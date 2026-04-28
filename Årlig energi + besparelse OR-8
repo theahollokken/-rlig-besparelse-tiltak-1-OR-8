@@ -1,0 +1,168 @@
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+import os
+
+# ── Konstanter ──────────────────────────────────────────
+rho           = 1.2
+cp            = 1005
+dt_h          = 5 / 60
+T_GRENSE      = 18.0
+LAF_TERSKEL   = 6000      # m³/h
+REDUKSJON     = 0.05      # 5 %
+
+BASE_DIR  = "/home/jovyan/Bachelor/OR8/"
+TREND_FIL = BASE_DIR + "MastertidOR8.csv"
+
+# ── Last inn trendfil ────────────────────────────────────
+df_trend = pd.read_csv(TREND_FIL, sep=",", encoding="latin-1")
+df_trend = df_trend.iloc[3:8067].reset_index(drop=True)
+
+COL_SQ430, COL_RF430, COL_OMLUFT = 10, 5, 17
+COL_RT430, COL_T_OMLUFT = 7, 4
+
+SQ430     = pd.to_numeric(df_trend.iloc[:, COL_SQ430],    errors="coerce")
+RF430     = pd.to_numeric(df_trend.iloc[:, COL_RF430],    errors="coerce")
+V_omluft  = pd.to_numeric(df_trend.iloc[:, COL_OMLUFT],   errors="coerce")
+RT430     = pd.to_numeric(df_trend.iloc[:, COL_RT430],    errors="coerce")
+T_omluft  = pd.to_numeric(df_trend.iloc[:, COL_T_OMLUFT], errors="coerce")
+
+gyldig     = (RF430 > 100) & (~RF430.isna())
+hvile_mask = gyldig & (RF430 <= LAF_TERSKEL)
+full_mask  = gyldig & (RF430 >  LAF_TERSKEL)
+
+# Nye luftmengder med −5 % i hvile (proporsjonalt)
+SQ430_ny    = SQ430.copy();    SQ430_ny.loc[hvile_mask]    *= (1 - REDUKSJON)
+RF430_ny    = RF430.copy();    RF430_ny.loc[hvile_mask]    *= (1 - REDUKSJON)
+V_omluft_ny = V_omluft.copy(); V_omluft_ny.loc[hvile_mask] *= (1 - REDUKSJON)
+
+# ── Robust loader for utetemp-filer ──────────────────────
+def les_utetemp(navn_fil, navn_maaned):
+    sti = os.path.join(BASE_DIR, navn_fil)
+    if not os.path.exists(sti):
+        return None
+    if navn_maaned.lower() == "februar":
+        df = pd.read_csv(sti, sep=",", encoding="latin-1", low_memory=False)
+        kolonne = "Temp opp mot master" if "Temp opp mot master" in df.columns else "Lufttemperatur"
+    else:
+        df = None
+        for sep in [",", ";"]:
+            try:
+                df_test = pd.read_csv(sti, sep=sep, encoding="latin-1", low_memory=False)
+                if "Lufttemperatur" in df_test.columns:
+                    df = df_test
+                    break
+            except Exception:
+                continue
+        if df is None:
+            return None
+        kolonne = "Lufttemperatur"
+    df = df.iloc[1:8065].reset_index(drop=True)
+    raw = df[kolonne].astype(str).str.replace(",", ".", regex=False)
+    return pd.to_numeric(raw, errors="coerce")
+
+# ── Analyse for én måned ─────────────────────────────────
+def analyser_maaned(navn_fil, navn_print):
+    T_ute = les_utetemp(navn_fil, navn_print)
+    if T_ute is None:
+        print(f"[ADVARSEL] Mangler {navn_fil} – hopper over {navn_print}")
+        return None
+
+    T_agg = T_ute.clip(lower=T_GRENSE)
+
+    def energi(SQ, RF, Vom):
+        m_frisk  = SQ  * rho / 3600
+        m_omluft = Vom * rho / 3600
+        m_total  = RF  * rho / 3600
+        T_inn    = (m_frisk * T_agg + m_omluft * T_omluft) / m_total
+        dT       = RT430 - T_inn
+        P_kW     = (m_total * cp * dT / 1000).where(gyldig)
+        return P_kW * dt_h, T_inn
+
+    E_orig, T_inn = energi(SQ430,    RF430,    V_omluft)
+    E_ny,   _     = energi(SQ430_ny, RF430_ny, V_omluft_ny)
+
+    Ev_orig = E_orig[gyldig & (E_orig > 0)].sum()
+    Ek_orig = E_orig[gyldig & (E_orig < 0)].abs().sum()
+    Ev_ny   = E_ny  [gyldig & (E_ny   > 0)].sum()
+    Ek_ny   = E_ny  [gyldig & (E_ny   < 0)].abs().sum()
+
+    return {
+        "navn": navn_print,
+        "T_ute": T_ute[gyldig].mean(),
+        "T_inn": T_inn[gyldig].mean(),
+        "Ev_orig": Ev_orig, "Ev_ny": Ev_ny, "dEv": Ev_orig - Ev_ny,
+        "Ek_orig": Ek_orig, "Ek_ny": Ek_ny, "dEk": Ek_orig - Ek_ny,
+        "netto":   (Ev_orig - Ev_ny) - (Ek_ny - Ek_orig),
+    }
+
+# ── Liste over måneder ───────────────────────────────────
+maaneder = [
+    ("UteTempJanuar.csv",     "Januar"),
+    ("utetemperaturer.csv",   "Februar"),
+    ("UteTempMars.csv",       "Mars"),
+    ("UteTempApril.csv",      "April"),
+    ("UteTempMai.csv",        "Mai"),
+    ("UteTempJuni.csv",       "Juni"),
+    ("UteTempJuli.csv",       "Juli"),
+    ("UteTempAugust.csv",     "August"),
+    ("UteTempSeptember.csv",  "September"),
+    ("UteTempOktober.csv",    "Oktober"),
+    ("UteTempNovember.csv",   "November"),
+    ("UteTempDesember.csv",   "Desember"),
+]
+
+resultater = [r for fil, navn in maaneder if (r := analyser_maaned(fil, navn)) is not None]
+
+# ── Tabell ───────────────────────────────────────────────
+print("\n" + "═"*120)
+print(f"OR8 (LAF) – ÅRLIG SAMMENLIGNING – 5 % redusert luftmengde i hvile")
+print("═"*120)
+print(f"{'Måned':<11s} {'T_ute':>6s} {'T_inn':>6s}  "
+      f"{'E_v,orig':>10s} {'E_v,ny':>10s} {'ΔE_v':>9s}   "
+      f"{'E_k,orig':>10s} {'E_k,ny':>10s} {'ΔE_k':>9s}   "
+      f"{'Netto':>9s}")
+print("─"*120)
+
+sum_Ev_orig = sum_Ev_ny = sum_Ek_orig = sum_Ek_ny = 0
+for r in resultater:
+    print(f"{r['navn']:<11s} {r['T_ute']:6.2f} {r['T_inn']:6.2f}  "
+          f"{r['Ev_orig']:10.1f} {r['Ev_ny']:10.1f} {r['dEv']:9.1f}   "
+          f"{r['Ek_orig']:10.1f} {r['Ek_ny']:10.1f} {r['dEk']:9.1f}   "
+          f"{r['netto']:9.1f}")
+    sum_Ev_orig += r['Ev_orig']; sum_Ev_ny += r['Ev_ny']
+    sum_Ek_orig += r['Ek_orig']; sum_Ek_ny += r['Ek_ny']
+
+print("─"*120)
+print(f"{'SUM ÅR':<11s} {'':>6s} {'':>6s}  "
+      f"{sum_Ev_orig:10.1f} {sum_Ev_ny:10.1f} {sum_Ev_orig-sum_Ev_ny:9.1f}   "
+      f"{sum_Ek_orig:10.1f} {sum_Ek_ny:10.1f} {sum_Ek_orig-sum_Ek_ny:9.1f}   "
+      f"{(sum_Ev_orig-sum_Ev_ny)-(sum_Ek_ny-sum_Ek_orig):9.1f}")
+print("═"*120)
+
+if sum_Ev_orig > 0:
+    pct = (sum_Ev_orig - sum_Ev_ny) / sum_Ev_orig * 100
+    print(f"\nÅrlig fjernvarme:  {sum_Ev_orig:.1f} → {sum_Ev_ny:.1f} kWh  "
+          f"(besparelse {sum_Ev_orig-sum_Ev_ny:.1f} kWh / {pct:.2f} %)")
+    print(f"Årlig kjøling:     {sum_Ek_orig:.1f} → {sum_Ek_ny:.1f} kWh  "
+          f"(endring {sum_Ek_ny-sum_Ek_orig:+.1f} kWh)")
+
+# Eksporter + plot
+pd.DataFrame(resultater).to_csv("OR8_aarlig_5pct.csv", index=False, decimal=",", sep=";")
+print("\nResultater eksportert til OR8_aarlig_5pct.csv")
+
+fig, ax = plt.subplots(figsize=(14, 6))
+navn = [r['navn'][:3] for r in resultater]
+x = np.arange(len(navn)); w = 0.4
+ax.bar(x - w/2, [r['dEv'] for r in resultater], w, color='#C0392B', alpha=0.85, label='Varmebesparelse')
+ax.bar(x + w/2, [r['dEk'] for r in resultater], w, color='#2A6EBB', alpha=0.85, label='Kjølebesparelse')
+ax.axhline(0, color='black', linewidth=0.6)
+ax.set_xticks(x); ax.set_xticklabels(navn)
+ax.set_ylabel('Energibesparelse [kWh]')
+ax.set_title('OR8 (LAF) – månedlig besparelse, 5 % redusert luftmengde i hvile',
+             fontsize=13, fontweight='bold')
+ax.legend(fontsize=10); ax.grid(True, axis='y', alpha=0.3)
+plt.tight_layout()
+plt.savefig('OR8_aar_5pct_besparelse.png', dpi=200, bbox_inches='tight')
+plt.show()
+print("\nFerdig!")
